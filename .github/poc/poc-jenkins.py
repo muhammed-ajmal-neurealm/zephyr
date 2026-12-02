@@ -7,8 +7,9 @@ Jenkins job or board is touched.
 
     python3 poc-jenkins.py --port 8090 --scenario pass|fail|notests [--minutes 3]
 
-pass     every board SUCCESS, each with a dummy log.html
-fail     some boards SUCCESS, one FAILURE, one NO TESTS (UNSTABLE, no log)
+pass     every board builds and passes, each with a dummy log.html and build.log
+fail     mspm0l2228 does not build (Build FAILURE, Test FAILURE), am62l builds
+         but its test fails, mspm33c321a has no tests (NO TESTS, no logs)
 notests  every board NO TESTS
 Each build request starts a fake parent build that finishes after --minutes.
 """
@@ -30,31 +31,51 @@ FIRST_NUMBER = 1
 BOARDS = [('mspm0g3519', 'MSPM0G3519_Test_Job'), ('mspm0l2228', 'MSPM0L2228_Test_Job'),
           ('mspm33c321a', 'MSPM33C321A_Test_Job'), ('asmam13e230', 'AM13E230_Test_Job'),
           ('am62l', 'AM62L_Test_Job')]
+# Per board: (board job result, build result). '' build result: nothing built.
 SCENARIOS = {
-    'pass':    ['SUCCESS', 'SUCCESS', 'SUCCESS', 'SUCCESS', 'SUCCESS'],
-    'fail':    ['SUCCESS', 'SUCCESS', 'UNSTABLE', 'SUCCESS', 'FAILURE'],
-    'notests': ['UNSTABLE', 'UNSTABLE', 'UNSTABLE', 'UNSTABLE', 'UNSTABLE'],
+    'pass':    [('SUCCESS', 'SUCCESS')] * 5,
+    'fail':    [('SUCCESS', 'SUCCESS'), ('FAILURE', 'FAILURE'), ('UNSTABLE', ''),
+                ('SUCCESS', 'SUCCESS'), ('FAILURE', 'SUCCESS')],
+    'notests': [('UNSTABLE', '')] * 5,
 }
 
 
 def load_config(scenario, minutes):
     results = SCENARIOS[scenario]
     return {'minutes': minutes,
-            'boards': [{'name': n, 'job': j, 'result': r} for (n, j), r in zip(BOARDS, results)]}
+            'boards': [{'name': n, 'job': j, 'result': r, 'build': b}
+                       for (n, j), (r, b) in zip(BOARDS, results)]}
 
 
-def dummy_log(name, result):
+def dummy_log(name, result, build):
     """A small log page in the spirit of a Robot Framework log.html."""
     ok = result == 'SUCCESS'
+    built = build == 'SUCCESS'
     rows = ''.join(
         f'<tr><td>{html.escape(t)}</td><td style="color:{"#1a7f37" if s == "PASS" else "#cf222e"}">{s}</td></tr>'
-        for t, s in [('sample.basic.helloworld :: build', 'PASS'),
-                     ('sample.basic.helloworld :: flash', 'PASS' if ok else 'FAIL'),
-                     ('sample.basic.helloworld :: Hello World! on serial', 'PASS' if ok else 'FAIL')])
+        for t, s in [('sample.basic.helloworld :: build', 'PASS' if built else 'FAIL'),
+                     ('sample.basic.helloworld :: flash', 'NOT RUN' if not built else 'PASS' if ok else 'FAIL'),
+                     ('sample.basic.helloworld :: Hello World! on serial',
+                      'NOT RUN' if not built else 'PASS' if ok else 'FAIL')])
     return (f'<html><head><title>{html.escape(name)} log (POC)</title></head>'
             f'<body style="font-family:sans-serif"><h2>{html.escape(name)} - Zephyr board tests (POC dummy log)</h2>'
             f'<p>Result: <b>{"PASS" if ok else "FAIL"}</b></p><table border="1" cellpadding="6">'
             f'<tr><th>Test</th><th>Status</th></tr>{rows}</table></body></html>')
+
+
+def dummy_build_log(name, build):
+    """A small build.log in the spirit of twister's."""
+    head = (f'===== {name}/sample.basic.helloworld/build.log (POC dummy build log)\n'
+            '-- Zephyr version: 4.4.0\n-- Board: ' + name + '\n-- Configuring done\n'
+            '[1/120] Building C object zephyr/CMakeFiles/zephyr.dir/lib/os/printk.c.obj\n')
+    if build == 'SUCCESS':
+        return head + ('[120/120] Linking C executable zephyr/zephyr.elf\n'
+                       'Memory region         Used Size  Region Size  %age Used\n'
+                       '           FLASH:       18 KB       128 KB     14.06%\n')
+    return head + ('[37/120] Building C object CMakeFiles/app.dir/src/main.c.obj\n'
+                   'FAILED: CMakeFiles/app.dir/src/main.c.obj\n'
+                   'src/main.c:11:9: error: implicit declaration of function \'prinf\'\n'
+                   'ninja: build stopped: subcommand failed.\n')
 
 
 def result_of(build):
@@ -137,13 +158,22 @@ class Handler(BaseHTTPRequestHandler):
                              f'| RESULT: POC')
             lines.append(f'Finished: {result_of(build) or "RUNNING"}')
             return self.send(200, '\n'.join(lines) + '\n', 'text/plain')
-        m = re.fullmatch(r'/job/ZEPHYR_DOCKER/job/([^/]+)/(\d+)/artifact/ci-artifacts/log\.html', path)
+        m = re.fullmatch(r'/job/ZEPHYR_DOCKER/job/([^/]+)/(\d+)/api/json', path)
+        if m:   # who started this board build: the parent build (board build numbers are parent * 10 + i)
+            return self.send(200, {'actions': [{'causes': [{'upstreamProject': 'ZEPHYR_DOCKER/Zephyr_Board_CI',
+                                                            'upstreamBuild': int(m.group(2)) // 10}]}]})
+        m = re.fullmatch(r'/job/ZEPHYR_DOCKER/job/([^/]+)/(\d+)/artifact/ci-artifacts/'
+                         r'(log\.html|build\.log|build-result\.txt)', path)
         if m:
             cfg = load_config(self.scenario, self.minutes)
             brd = next((b for b in cfg['boards'] if b['job'] == m.group(1)), None)
-            if not brd or brd['result'] == 'UNSTABLE':
+            if not brd or brd['result'] == 'UNSTABLE' or not brd['build']:
                 return self.send(404, 'no artifact', 'text/plain')
-            return self.send(200, dummy_log(brd['name'], brd['result']), 'text/html')
+            if m.group(3) == 'log.html':
+                return self.send(200, dummy_log(brd['name'], brd['result'], brd['build']), 'text/html')
+            if m.group(3) == 'build.log':
+                return self.send(200, dummy_build_log(brd['name'], brd['build']), 'text/plain')
+            return self.send(200, brd['build'] + '\n', 'text/plain')
         return self.send(404, {'message': 'not part of the POC stand-in: ' + path})
 
     def do_GET(self):
