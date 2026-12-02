@@ -1,0 +1,26 @@
+# PROOF-OF-CONCEPT ONLY: a stand-in for the repository's other checks
+# (compliance, builds). It fails on purpose when the pull request's branch
+# name contains "other-fail", so the board workflow's skip can be shown.
+name: POC other check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compliance:
+    name: Compliance (POC)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pass, or fail on purpose for an "other-fail" branch
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          sleep 30
+          if [[ "$BRANCH" == *other-fail* ]]; then
+            echo "POC: this check fails on purpose (branch name contains other-fail)"
+            exit 1
+          fi
+          echo "POC: this check passes"
